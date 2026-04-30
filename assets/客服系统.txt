@@ -1,0 +1,627 @@
+# 星彩平台 · 客服系统说明文档
+
+本文档汇总仓库内「在线客服」相关的前后端代码位置、接口约定、数据结构与源码摘录，便于交接或二次开发。
+
+---
+
+## 1. 概述与现状
+
+| 层级 | 说明 |
+|------|------|
+| **前端 UI** | `SupportChatPanel`：悬浮 FAB、会话面板、本地 `useState` 消息列表；发送后用 `setTimeout` 模拟客服回复。**未调用**后端 `/api/support/*`。 |
+| **后端 API** | `server/index.js` 已实现 FAQ、开会话、拉消息、发消息、已读、图片上传，以及管理端会话列表、详情、回复、备注、快捷回复；配合 **Socket.IO** 向管理员房间与用户房间推送 `support:new_message` 等事件。 |
+| **数据持久化** | `server/supportData.js` 使用 JSON 文件（默认 `supportData.json`）存储 `sessions`、`messages`、`notes`、`faq`、`quickReplies` 等；与同文件内的用户、钱包、代理等逻辑共用同一数据源。 |
+| **管理后台页面** | `AdminSupportPage` 使用**静态假数据**，未对接 `/api/admin/support/*`。 |
+
+若要正式上线人工客服闭环，需在 `SupportChatPanel` 中接入：`POST /api/support/session/open`、`GET/POST` 消息接口，并监听 Socket 事件刷新列表。
+
+---
+
+## 2. 文件清单
+
+| 路径 | 作用 |
+|------|------|
+| `src/context/SupportChatContext.tsx` | 全局开关、`prefill`、`autoSend`、自定义事件 `open-support-chat`。 |
+| `src/components/support/SupportChatPanel.tsx` | 客服面板与 FAB（可拖拽，位置存 `sessionStorage`）。 |
+| `src/App.tsx` | `SupportChatProvider` 包裹路由，`SupportChatPanel` 全局挂载。 |
+| `src/pages/assets/DepositPage.tsx` | 充值提交后 `setPrefill` + `setAutoSend(true)` + `openChat()`。 |
+| `src/pages/assets/WithdrawPage.tsx` | 同类客服预填逻辑（若有）。 |
+| `src/components/layout/MobileBottomNav.tsx` | 底栏「客服」派发 `window.dispatchEvent(new CustomEvent('open-support-chat'))`。 |
+| `src/pages/game/GameHallPage.tsx` | `useSupportChat().openChat` 等入口。 |
+| `src/pages/admin/index.tsx` | `AdminSupportPage`（假数据会话列表）。 |
+| `src/styles/speedx.css` | 约 **2729–3183** 行：`.sx-support-*` 主样式。 |
+| `src/styles/xingcai.css` | 约 **1871–1912** 行：在线状态点、面板降级、`disabled` 等补充。 |
+| `server/index.js` | `pubMsg`、`/api/support/*`、`/api/admin/support/*`、Socket 房间与 `support:typing`。 |
+| `server/supportData.js` | 会话/消息/FAQ/快捷回复/备注等数据层（整文件约 1682 行，含用户与钱包）。 |
+| `server/runtimePaths.js` | `uploadsSupportDir` 等上传目录解析。 |
+| `server/uploads/support/` | 客服图片上传落地目录（由 API 写入）。 |
+
+---
+
+## 3. 前端：`SupportChatContext.tsx`（全文）
+
+```tsx
+import { createContext, useContext, useState, useCallback, useEffect, type ReactNode } from 'react'
+
+interface SupportChatState {
+  isOpen: boolean
+  prefillMessage: string
+  autoSend: boolean
+  openChat: () => void
+  closeChat: () => void
+  setPrefill: (message: string) => void
+  setAutoSend: (auto: boolean) => void
+}
+
+const SupportChatContext = createContext<SupportChatState | null>(null)
+
+export function SupportChatProvider({ children }: { children: ReactNode }) {
+  const [isOpen, setIsOpen] = useState(false)
+  const [prefillMessage, setPrefillMessage] = useState('')
+  const [autoSend, setAutoSend] = useState(false)
+
+  const openChat = useCallback(() => setIsOpen(true), [])
+  const closeChat = useCallback(() => {
+    setIsOpen(false)
+    setPrefillMessage('')
+    setAutoSend(false)
+  }, [])
+
+  const setPrefill = useCallback((message: string) => {
+    setPrefillMessage(message)
+  }, [])
+
+  useEffect(() => {
+    const onOpen = () => setIsOpen(true)
+    window.addEventListener('open-support-chat', onOpen)
+    return () => window.removeEventListener('open-support-chat', onOpen)
+  }, [])
+
+  return (
+    <SupportChatContext.Provider
+      value={{
+        isOpen,
+        prefillMessage,
+        autoSend,
+        openChat,
+        closeChat,
+        setPrefill,
+        setAutoSend,
+      }}
+    >
+      {children}
+    </SupportChatContext.Provider>
+  )
+}
+
+export function useSupportChat() {
+  const context = useContext(SupportChatContext)
+  if (!context) {
+    throw new Error('useSupportChat must be used within SupportChatProvider')
+  }
+  return context
+}
+```
+
+---
+
+## 4. 前端：`SupportChatPanel.tsx`（全文）
+
+```tsx
+import { useState, useEffect, useRef, useCallback } from 'react'
+import { X } from 'lucide-react'
+import { useSupportChat } from '../../context/SupportChatContext'
+
+interface Message {
+  id: string
+  type: 'user' | 'agent' | 'system'
+  content: string
+  timestamp: number
+}
+
+function HeadsetIcon() {
+  return (
+    <svg className="sx-support-fab__svg" width="22" height="22" viewBox="0 0 24 24" fill="none" aria-hidden>
+      <path
+        d="M4 14v3a2 2 0 002 2h1v-7H6a2 2 0 00-2 2zm16-1v4a2 2 0 01-2 2h-1v-8h1a2 2 0 012 2z"
+        fill="currentColor"
+      />
+      <path
+        d="M7 12v8a1 1 0 001 1h1a3 3 0 003-3v-1.5M17 12v8a1 1 0 01-1 1h-1a3 3 0 01-3-3v-1.5M8 10V7a4 4 0 118 0v3"
+        stroke="currentColor"
+        strokeWidth="1.6"
+        strokeLinecap="round"
+      />
+    </svg>
+  )
+}
+
+const FAB_POS_KEY = 'sx-support-fab-offset-v1'
+
+function readStoredFabOffset(): { x: number; y: number } {
+  try {
+    const raw = sessionStorage.getItem(FAB_POS_KEY)
+    if (!raw) return { x: 0, y: 0 }
+    const j = JSON.parse(raw) as { x?: number; y?: number }
+    const x = Number(j.x)
+    const y = Number(j.y)
+    if (!Number.isFinite(x) || !Number.isFinite(y)) return { x: 0, y: 0 }
+    return { x, y }
+  } catch {
+    return { x: 0, y: 0 }
+  }
+}
+
+function clampFabOffset(x: number, y: number) {
+  if (typeof window === 'undefined') return { x: 0, y: 0 }
+  const vw = window.innerWidth
+  const vh = window.innerHeight
+  const fab = 56
+  const pad = 10
+  const minX = -(vw - fab - pad * 2)
+  const maxX = 0
+  const minY = -(vh - fab - 120)
+  const maxY = Math.min(100, vh * 0.25)
+  return {
+    x: Math.min(maxX, Math.max(minX, x)),
+    y: Math.min(maxY, Math.max(minY, y)),
+  }
+}
+
+export function SupportChatPanel() {
+  const { isOpen, prefillMessage, autoSend, openChat, closeChat } = useSupportChat()
+  const [messages, setMessages] = useState<Message[]>([])
+  const [input, setInput] = useState('')
+  const [sending, setSending] = useState(false)
+  const [fabOffset, setFabOffset] = useState(() =>
+    typeof window !== 'undefined' ? readStoredFabOffset() : { x: 0, y: 0 },
+  )
+  const fabDragRef = useRef<{
+    pointerId: number
+    startX: number
+    startY: number
+    originX: number
+    originY: number
+  } | null>(null)
+  const fabDidDragRef = useRef(false)
+  const messagesEndRef = useRef<HTMLDivElement>(null)
+  const inputRef = useRef<HTMLInputElement>(null)
+
+  useEffect(() => {
+    messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' })
+  }, [messages])
+
+  useEffect(() => {
+    if (!isOpen) return
+    setMessages((prev) => {
+      if (prev.length > 0) return prev
+      return [
+        {
+          id: 'welcome',
+          type: 'system',
+          content: '欢迎使用星彩娱乐客服系统，请问有什么可以帮助您的？',
+          timestamp: Date.now(),
+        },
+      ]
+    })
+  }, [isOpen])
+
+  const handleSendMessage = useCallback(async (content: string) => {
+    if (!content.trim() || sending) return
+
+    const userMsg: Message = {
+      id: `user-${Date.now()}`,
+      type: 'user',
+      content: content.trim(),
+      timestamp: Date.now(),
+    }
+
+    setMessages((prev) => [...prev, userMsg])
+    setInput('')
+    setSending(true)
+
+    setTimeout(() => {
+      const agentMsg: Message = {
+        id: `agent-${Date.now()}`,
+        type: 'agent',
+        content: '您好，已收到您的消息，客服专员正在处理，请稍候...',
+        timestamp: Date.now(),
+      }
+      setMessages((prev) => [...prev, agentMsg])
+      setSending(false)
+    }, 1000)
+  }, [sending])
+
+  const handleSendMessageRef = useRef(handleSendMessage)
+  handleSendMessageRef.current = handleSendMessage
+
+  useEffect(() => {
+    if (isOpen && prefillMessage && autoSend) {
+      setInput(prefillMessage)
+      const t = setTimeout(() => {
+        void handleSendMessageRef.current(prefillMessage)
+      }, 100)
+      return () => clearTimeout(t)
+    }
+  }, [isOpen, prefillMessage, autoSend])
+
+  useEffect(() => {
+    if (isOpen) {
+      setTimeout(() => {
+        inputRef.current?.focus()
+      }, 100)
+    }
+  }, [isOpen])
+
+  useEffect(() => {
+    const onResize = () => {
+      setFabOffset((o) => {
+        const c = clampFabOffset(o.x, o.y)
+        try {
+          sessionStorage.setItem(FAB_POS_KEY, JSON.stringify(c))
+        } catch {
+          /* ignore */
+        }
+        return c
+      })
+    }
+    window.addEventListener('resize', onResize)
+    return () => window.removeEventListener('resize', onResize)
+  }, [])
+
+  function handleSubmit(e: React.FormEvent) {
+    e.preventDefault()
+    handleSendMessage(input)
+  }
+
+  function formatTime(timestamp: number) {
+    return new Date(timestamp).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' })
+  }
+
+  const onFabPointerDown = useCallback((e: React.PointerEvent<HTMLButtonElement>) => {
+    if (e.button !== 0) return
+    fabDidDragRef.current = false
+    fabDragRef.current = {
+      pointerId: e.pointerId,
+      startX: e.clientX,
+      startY: e.clientY,
+      originX: fabOffset.x,
+      originY: fabOffset.y,
+    }
+    e.currentTarget.setPointerCapture(e.pointerId)
+  }, [fabOffset.x, fabOffset.y])
+
+  const onFabPointerMove = useCallback(
+    (e: React.PointerEvent<HTMLButtonElement>) => {
+      const d = fabDragRef.current
+      if (!d || e.pointerId !== d.pointerId) return
+      const dx = e.clientX - d.startX
+      const dy = e.clientY - d.startY
+      if (Math.hypot(dx, dy) > 5) fabDidDragRef.current = true
+      setFabOffset(clampFabOffset(d.originX + dx, d.originY + dy))
+    },
+    [],
+  )
+
+  const onFabPointerUp = useCallback((e: React.PointerEvent<HTMLButtonElement>) => {
+    const d = fabDragRef.current
+    if (!d || e.pointerId !== d.pointerId) return
+    try {
+      e.currentTarget.releasePointerCapture(e.pointerId)
+    } catch {
+      /* ignore */
+    }
+    fabDragRef.current = null
+    setFabOffset((o) => {
+      const c = clampFabOffset(o.x, o.y)
+      try {
+        sessionStorage.setItem(FAB_POS_KEY, JSON.stringify(c))
+      } catch {
+        /* ignore */
+      }
+      return c
+    })
+  }, [])
+
+  const onFabClick = useCallback(
+    (e: React.MouseEvent<HTMLButtonElement>) => {
+      if (fabDidDragRef.current) {
+        e.preventDefault()
+        e.stopPropagation()
+        fabDidDragRef.current = false
+        return
+      }
+      openChat()
+    },
+    [openChat],
+  )
+
+  return (
+    <>
+      {isOpen && (
+        <>
+          <button
+            type="button"
+            className="sx-support-backdrop"
+            aria-label="关闭客服窗口"
+            onClick={closeChat}
+          />
+          <div className="sx-support-panel sx-support-panel--open" aria-hidden={false}>
+            <div className="sx-support-panel__hd">
+              <div>
+                <h2 className="sx-support-panel__title">在线客服</h2>
+                <p className="sx-support-panel__sub">星彩娱乐 · 智能与人工服务</p>
+                <p className="sx-support-panel__sub sx-support-panel__sub--status">
+                  <span className="sx-support-online-dot" aria-hidden />
+                  在线
+                </p>
+              </div>
+              <div className="sx-support-panel__hd-actions">
+                <button type="button" className="sx-support-close" aria-label="关闭" onClick={closeChat}>
+                  <X size={18} strokeWidth={1.5} style={{ display: 'block' }} />
+                </button>
+              </div>
+            </div>
+
+            <div className="sx-support-panel__body">
+              {messages.map((msg) => {
+                if (msg.type === 'system') {
+                  return (
+                    <p key={msg.id} className="sx-support-msg sx-support-msg--sys">
+                      {msg.content}
+                    </p>
+                  )
+                }
+                const mine = msg.type === 'user'
+                return (
+                  <div
+                    key={msg.id}
+                    className={['sx-support-row', mine ? 'sx-support-row--mine' : ''].filter(Boolean).join(' ')}
+                  >
+                    <div
+                      className={[
+                        'sx-support-bubble',
+                        mine ? 'sx-support-bubble--mine' : 'sx-support-bubble--staff',
+                      ]
+                        .filter(Boolean)
+                        .join(' ')}
+                    >
+                      <p>{msg.content}</p>
+                      <time className="sx-support-time">{formatTime(msg.timestamp)}</time>
+                    </div>
+                  </div>
+                )
+              })}
+              <div ref={messagesEndRef} />
+            </div>
+
+            <div className="sx-support-panel__ft">
+              <form onSubmit={handleSubmit} className="sx-support-panel__row">
+                <input
+                  ref={inputRef}
+                  className="sx-support-input"
+                  type="text"
+                  value={input}
+                  onChange={(e) => setInput(e.target.value)}
+                  placeholder="输入消息…"
+                  disabled={sending}
+                  autoComplete="off"
+                />
+                <button
+                  type="submit"
+                  className="sx-support-send"
+                  disabled={sending || !input.trim()}
+                >
+                  发送
+                </button>
+              </form>
+            </div>
+          </div>
+        </>
+      )}
+
+      {!isOpen && (
+        <div
+          className="sx-support-fab-wrap"
+          style={{ transform: `translate(${fabOffset.x}px, ${fabOffset.y}px)` }}
+        >
+          <button
+            type="button"
+            className="sx-support-fab sx-support-fab--draggable"
+            aria-label="拖动或打开在线客服"
+            onPointerDown={onFabPointerDown}
+            onPointerMove={onFabPointerMove}
+            onPointerUp={onFabPointerUp}
+            onPointerCancel={onFabPointerUp}
+            onClick={onFabClick}
+          >
+            <HeadsetIcon />
+          </button>
+        </div>
+      )}
+    </>
+  )
+}
+```
+
+**实现说明（面板挂载）**：关闭时不要挂载整块 `.sx-support-panel`，否则在部分页面会因层级导致透明层挡住底栏（源码注释已说明）。
+
+---
+
+## 5. `App.tsx` 挂载方式
+
+```tsx
+<SupportChatProvider>
+  <Routes>{/* ...路由... */}</Routes>
+  <SupportChatPanel />
+</SupportChatProvider>
+```
+
+路由：`/admin/support` → `AdminSupportPage`。
+
+---
+
+## 6. 业务集成示例：充值页预填并自动发送
+
+`DepositPage.tsx` 中（逻辑摘要）：
+
+1. `apiGet('/api/me/summary')` 取用户 ID（失败则用 `****`）。
+2. 组装文案：`id${userId}${支付方式}存款${金额}，请给我充值账户。`
+3. `setPrefill(message)`、`setAutoSend(true)`、`openChat()`。
+
+`WithdrawPage.tsx` 可使用同一套 `useSupportChat()`。
+
+---
+
+## 7. 移动端底栏打开客服
+
+`MobileBottomNav.tsx`：`item.key === 'support'` 时执行：
+
+```js
+window.dispatchEvent(new CustomEvent('open-support-chat'))
+```
+
+与 `SupportChatContext` 中的监听器对应。
+
+---
+
+## 8. 样式引用
+
+- **`src/styles/speedx.css`**：从注释「在线客服（悬浮入口 + 会话面板…）」起至 `.sx-support-fab__badge` 结束（约 2729–3183 行），包含 backdrop、panel、气泡、输入区、FAB。
+- **`src/styles/xingcai.css`**：`.sx-support-panel__sub--status`、`.sx-support-online-dot`、`@supports not (color: color-mix…)` 下的面板降级、`.sx-support-send:disabled` 等（约 1871 行起）。
+
+---
+
+## 9. 后端：消息对外字段 `pubMsg`
+
+`server/index.js`：
+
+```js
+function pubMsg(m) {
+  if (!m) return null;
+  return {
+    id: m.id,
+    session_id: m.sessionId,
+    sender_role: m.senderRole,
+    sender_id: m.senderId,
+    content: m.content,
+    read_at: m.readAt ?? null,
+    created_at: m.createdAt,
+  };
+}
+```
+
+---
+
+## 10. 后端：HTTP 接口一览
+
+### 用户侧（需登录 `authUser`）
+
+| 方法 | 路径 | 说明 |
+|------|------|------|
+| GET | `/api/support/faq` | FAQ 列表，`sd.getFaq()` |
+| POST | `/api/support/session/open` | 打开或复用唯一 `open` 会话；可选写入 IP 归属；向 `support_admin_room` 推送 `support:session_updated` |
+| POST | `/api/support/upload-image` | Body：`imageBase64`（data URL）；校验 PNG/JPG/WEBP/GIF，≤5MB；写入 `uploads/support`，返回 URL |
+| GET | `/api/support/messages` | Query：`session_id`、可选 `before`、`limit`（默认 80，最大 200） |
+| POST | `/api/support/messages/send` | Body：`session_id`、`content`；用户侧频率限制 `rateLimitUser`；`insertUserMessage`；向管理员房间 `support:new_message` |
+| POST | `/api/support/messages/read` | Body：`session_id`；`markUserRead` |
+
+静态文件：`GET /uploads/support/*` 映射本地目录。
+
+### 管理侧（需 `authAdmin`）
+
+| 方法 | 路径 | 说明 |
+|------|------|------|
+| GET | `/api/admin/support/sessions` | 会话列表（含未读、用户昵称、IP 归属补全等） |
+| GET | `/api/admin/support/session/:id/detail` | 会话 + 消息 + 备注 + 用户资产摘要 + 订单/流水节选 |
+| POST | `/api/admin/support/session/:id/reply` | Body：`content`；`insertAdminMessage`；向 `support_user_${userId}` 推送 `support:new_message` |
+| POST | `/api/admin/support/session/:id/read` | `markAdminRead` |
+| POST | `/api/admin/support/session/:id/note` | Body：`content`；`addNote` |
+| GET | `/api/admin/support/quick-replies` | 快捷回复列表 |
+| POST | `/api/admin/support/quick-replies` | Body：`title`、`content`；`addQuickReply` |
+
+具体实现以仓库中 `server/index.js` 为准（含错误码、`clientIp`、`resolveIpLocation` 等）。
+
+---
+
+## 11. 后端：Socket.IO
+
+连接鉴权后：
+
+- **管理员**：`socket.join('support_admin_room')`
+- **普通用户**：`socket.join('support_user_${socket.uid}')`
+
+事件：
+
+- 客户端 `support:typing`（非 admin）：服务端转发到 `support_admin_room`，载荷 `{ sessionId, userId }`。
+- 服务端推送示例：`support:new_message`、`support:session_updated`（见各路由）。
+
+---
+
+## 12. `supportData.js`：默认数据中与客服相关的字段
+
+```js
+function defaultData() {
+  return {
+    users: [],
+    sessions: [],
+    messages: [],
+    notes: [],
+    quickReplies: [
+      { id: 'q1', title: '充值多久到账', content: '充值提交后由人工核对，一般当日处理，请保持在线。' },
+      { id: 'q2', title: '提现规则', content: '提现需在工作日 9:00—21:00 发起，具体以风控审核为准。' },
+      { id: 'q3', title: '修改银行卡', content: '请发送开户名与卡号后四位，我们将引导您完成核验。' },
+    ],
+    faq: [
+      { id: 'f1', q: '如何充值？', a: '点击「快捷充值」进入在线客服，由专属坐席为您提供收款账户并协助入账确认。' },
+      { id: 'f2', q: '提现多久到？', a: '请先绑定本人储蓄卡；审核通过后预计 2 小时内划入绑定卡，节假日顺延。' },
+      { id: 'f3', q: '买涨买跌规则？', a: '请在产品页阅读产品说明与风险揭示；具体规则以合同约定及官方披露为准。' },
+    ],
+    withdrawIntents: [],
+    depositIntents: [],
+    ledger: [],
+    adminActionLogs: [],
+  };
+}
+```
+
+---
+
+## 13. `supportData.js`：会话与消息核心函数（摘录）
+
+以下为 `server/supportData.js` 中与客服直接相关的逻辑摘要；行号随文件变更可能漂移，以源文件为准。
+
+- `findOpenSession(userId)`：查找 `status === 'open'` 的会话。
+- `openOrCreateSession(userId, clientIp, clientIpLocation)`：有则更新 IP/归属；无则新建 `s_` 会话并 `save()`。
+- `getSessionById(id)`、`listSessionsForAdmin()`（按未读与时间排序，最多 500 条）。
+- `sessionDetailForAdmin(sessionId)`：会话 + 用户 + 消息 + 备注。
+- `listMessages(sessionId, { before, limit })`：时间正序，支持分页。
+- `insertUserMessage` / `insertAdminMessage`：写入 `cache.messages`，更新 `unreadForAdmin` / `unreadForUser`、`lastMessageAt`。
+- `markUserRead` / `markAdminRead`：按角色标记 `readAt`。
+- `addNote`、`listQuickReplies`、`addQuickReply`、`getFaq`。
+
+**导出**：见文件末尾 `module.exports`（含 `openOrCreateSession`、`listMessages`、`insertUserMessage` 等）。
+
+---
+
+## 14. 管理后台 `AdminSupportPage`
+
+路径：`src/pages/admin/index.tsx` 中的 `AdminSupportPage`。
+
+- 使用组件内写死的 `chatSessions` 数组展示列表。
+- 点击会话为 `alert('打开与 xxx 的对话')`。
+- **未调用** `/api/admin/support/sessions` 或详情接口。
+
+---
+
+## 15. 后续接入建议（简要）
+
+1. 用户打开面板时：`POST /api/support/session/open`，保存返回的 `session.id`。
+2. `GET /api/support/messages?session_id=...` 拉历史；滚动加载可用 `before` + 消息 `id`。
+3. 发送：`POST /api/support/messages/send`；进入面板或焦点时 `POST .../read`。
+4. 使用与登录相同的 JWT，在前端初始化 `socket.io-client`，`auth: { token }`，监听 `support:new_message` 合并到列表。
+5. 图片：先 `POST /api/support/upload-image`，再将返回的 URL 作为消息内容或扩展字段（若后端支持富文本需另行约定）。
+
+---
+
+*文档生成自仓库当前结构；修改源码时请同步更新本节与此文档。*
