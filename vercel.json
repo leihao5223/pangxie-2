@@ -1,6 +1,7 @@
 {
   "version": 2,
   "name": "daduhui-admin",
+  "installCommand": "npm ci",
   "builds": [
     {
       "src": "package.json",
