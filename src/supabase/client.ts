@@ -12,7 +12,12 @@ export function getSupabaseUrl(): string {
 
 export const supabaseUrl = getSupabaseUrl();
 /** 构建时由 webpack DefinePlugin 注入，本地见根目录 `.env` */
-export const supabaseAnonKey = process.env.SUPABASE_ANON_KEY || '';
+const injectedKey = (process.env.SUPABASE_ANON_KEY || '').trim();
+/**
+ * Vercel 未配置环境变量时 @supabase/supabase-js 会在 createClient 里 throw（「supabaseKey is required」），
+ * 导致整页白屏。无密钥时用占位串仅保证能挂载；真实请求仍依赖你在后台配置 SUPABASE_ANON_KEY。
+ */
+export const supabaseAnonKey = injectedKey || '__MISSING_SUPABASE_ANON_KEY__';
 
 export const supabase = createClient<Database>(supabaseUrl, supabaseAnonKey, {
   auth: {
