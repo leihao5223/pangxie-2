@@ -33,7 +33,8 @@ module.exports = (env, argv) => {
     output: {
       path: path.resolve(__dirname, 'dist'),
       filename: 'bundle.js',
-      publicPath: 'auto'
+      // 根路径绝对地址，避免非根路径打开时相对 bundle.js 404；Vercel SPA 必备
+      publicPath: '/',
     },
     module: {
       rules: [
